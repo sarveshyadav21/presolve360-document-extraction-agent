@@ -1,0 +1,22 @@
+node_modules/
+dist/
+.env
+output/
+*.log
+
+# OCR output
+output/ocr_logs/
+
+# Debug files
+output/debug/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+
+# Temporary
+*.tmp
