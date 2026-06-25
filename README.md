@@ -14,6 +14,12 @@ Deterministic pipeline: OCR receipts/invoices, extract structured fields via loc
 | Output | CSV + per-document evidence JSON |
 
 ## Prerequisites
+# ollama installation
+use command in powershell 
+irm https://ollama.com/install.ps1 | iex
+or
+
+download using link: https://ollama.com/download/windows
 
 ```bash
 ollama serve
