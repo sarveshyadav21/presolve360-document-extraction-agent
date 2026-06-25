@@ -67,15 +67,19 @@ export function initCsv(): void {
   logger.info(`Initialised CSV output at: ${CSV_OUTPUT_PATH}`);
 }
 
-export function writeCsv(records: PipelineRecord[]): void {
+export function recordsToCsv(records: PipelineRecord[]): string {
   const sorted = [...records].sort(compareRecords);
   const rows = sorted.map((record) =>
     CSV_HEADERS.map((col) => flattenRecord(record)[col]),
   );
-  const csv = stringify([CSV_HEADERS, ...rows], { quoted: true });
+  return stringify([CSV_HEADERS, ...rows], { quoted: true });
+}
+
+export function writeCsv(records: PipelineRecord[]): void {
+  const csv = recordsToCsv(records);
   fs.writeFileSync(CSV_OUTPUT_PATH, csv, "utf8");
   logger.info(
-    `Wrote ${sorted.length} CSV row(s) sorted for review (FAIL/REVIEW first, then lowest confidence).`,
+    `Wrote ${records.length} CSV row(s) sorted for review (FAIL/REVIEW first, then lowest confidence).`,
   );
 }
 

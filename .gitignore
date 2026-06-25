@@ -3,6 +3,7 @@ dist/
 .env
 output/
 *.log
+web/.next/
 
 # OCR output
 output/ocr_logs/

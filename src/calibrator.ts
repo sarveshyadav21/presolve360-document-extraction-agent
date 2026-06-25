@@ -1,14 +1,4 @@
-/**
- * src/calibrator.ts
- * Deterministic confidence scoring and status assignment.
- *
- * Status rules:
- *   FAIL   — any critical issue
- *   REVIEW — soft issues present or confidence < 0.80
- *   PASS   — no critical or soft issues, confidence >= 0.80
- *
- * Warnings (line items, missing tax, etc.) do not block PASS.
- */
+
 
 import { ReviewStatus } from "./types.js";
 import type { ValidationResult, CalibrationResult } from "./types.js";

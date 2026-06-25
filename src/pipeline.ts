@@ -32,6 +32,25 @@ export interface PipelineOptions {
   skipEvidenceFile?: boolean;
 }
 
+export type PipelineStage =
+  | "ocr"
+  | "regex"
+  | "llm"
+  | "verify"
+  | "validate"
+  | "calibrate"
+  | "done";
+
+export interface ProgressEvent {
+  fileName: string;
+  fileIndex: number;
+  fileTotal: number;
+  stage: PipelineStage;
+  message?: string;
+}
+
+export type ProgressCallback = (event: ProgressEvent) => void;
+
 const EMPTY_EXTRACTION: InvoiceExtraction = {
   vendor_name: null,
   date: null,
@@ -102,18 +121,47 @@ function assemblePipelineRecord(
   };
 }
 
+function emitProgress(
+  onProgress: ProgressCallback | undefined,
+  event: Omit<ProgressEvent, "fileIndex" | "fileTotal"> & {
+    fileIndex?: number;
+    fileTotal?: number;
+  },
+): void {
+  onProgress?.({
+    fileIndex: event.fileIndex ?? 0,
+    fileTotal: event.fileTotal ?? 1,
+    fileName: event.fileName,
+    stage: event.stage,
+    message: event.message,
+  });
+}
+
 export async function processFile(
   filePath: string,
   options: PipelineOptions = {},
+  onProgress?: ProgressCallback,
+  progressMeta?: { fileIndex: number; fileTotal: number },
 ): Promise<PipelineRecord> {
   const fileName = path.basename(filePath);
+  const fileIndex = progressMeta?.fileIndex ?? 0;
+  const fileTotal = progressMeta?.fileTotal ?? 1;
+
+  const progress = (
+    stage: PipelineStage,
+    message?: string,
+  ): void =>
+    emitProgress(onProgress, { fileName, fileIndex, fileTotal, stage, message });
+
   logger.info(`\n${"─".repeat(60)}`);
   logger.info(`Processing: ${fileName}`);
   logger.info(`${"─".repeat(60)}`);
 
+  progress("ocr", "Reading document text…");
   const { text: ocrText, metadata: ocrMeta } = await processDocument(filePath);
   const ocrQuality = assessOcrQuality(ocrText);
 
+  progress("regex", "Finding totals, dates, and vendor…");
   const regexCandidates = extractRegexCandidates(ocrText);
   logger.info(
     `[${fileName}] Regex candidates: ` +
@@ -129,6 +177,7 @@ export async function processFile(
   let schemaRepairs: string[] = [];
 
   if (ocrMeta.success) {
+    progress("llm", "Extracting fields with local AI…");
     const result = await extractInvoice(ocrText, fileName, {
       model: options.model,
     });
@@ -141,7 +190,7 @@ export async function processFile(
     logger.warn(`[${fileName}] Skipping extraction — OCR stage failed.`);
   }
 
-  // Repair runs inside extractInvoice (repairRawJson); verify reconciles with OCR anchors.
+  progress("verify", "Cross-checking against OCR anchors…");
   const { extraction: verified, evidence } = verifyExtraction(
     extraction ?? EMPTY_EXTRACTION,
     ocrText,
@@ -174,6 +223,7 @@ export async function processFile(
     }
   }
 
+  progress("validate", "Running business rules…");
   const validationResult = validate(
     verified,
     ocrText,
@@ -183,6 +233,7 @@ export async function processFile(
     evidence,
   );
 
+  progress("calibrate", "Scoring confidence…");
   const calibrationResult = calibrate(validationResult, fileName);
 
   const record = assemblePipelineRecord(
@@ -211,7 +262,41 @@ export async function processFile(
       `warnings=${validationResult.warnings.length}`,
   );
 
+  progress("done", `Finished — ${record.status}`);
   return record;
+}
+
+export async function processFiles(
+  filePaths: string[],
+  options: PipelineOptions = {},
+  onProgress?: ProgressCallback,
+): Promise<PipelineRecord[]> {
+  const records: PipelineRecord[] = [];
+  const fileTotal = filePaths.length;
+
+  for (let index = 0; index < filePaths.length; index++) {
+    const filePath = filePaths[index];
+    try {
+      const record = await processFile(
+        filePath,
+        options,
+        onProgress,
+        { fileIndex: index, fileTotal },
+      );
+      records.push(record);
+    } catch (err) {
+      logger.error(`Failed ${path.basename(filePath)}: ${err}`);
+      onProgress?.({
+        fileName: path.basename(filePath),
+        fileIndex: index,
+        fileTotal,
+        stage: "done",
+        message: `Error — ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  }
+
+  return records;
 }
 
 function printSummary(records: PipelineRecord[]): void {

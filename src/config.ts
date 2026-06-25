@@ -1,42 +1,31 @@
-/** Pipeline config, paths, and logger. */
 
 import * as dotenv from "dotenv";
 import * as fs from "fs";
 import * as path from "path";
 import * as winston from "winston";
 
-// Load .env file (must be called before reading process.env)
 dotenv.config();
 
-/** Root of the typescript_version project */
 export const BASE_DIR = path.resolve(__dirname, "..");
 
-/** Directory containing source documents (.png / .jpg / .pdf) */
 export const INPUT_DIR = path.resolve(
   process.env["INPUT_DIR"] ?? path.join(BASE_DIR, "input"),
 );
 
-/** Root output directory */
 export const OUTPUT_DIR = path.resolve(
   process.env["OUTPUT_DIR"] ?? path.join(BASE_DIR, "output"),
 );
 
-/** Per-file OCR text audit logs */
 export const OCR_LOGS_DIR = path.join(OUTPUT_DIR, "ocr_logs");
 
-/** Path to the final results CSV */
 export const CSV_OUTPUT_PATH = path.join(OUTPUT_DIR, "results.csv");
 
-/** Path to the pipeline log file */
 export const LOG_FILE_PATH = path.join(OUTPUT_DIR, "pipeline.log");
 
-/** Evaluation ground-truth directory */
 export const EVAL_DIR = path.join(BASE_DIR, "eval");
 
-/** Default ground-truth labels file */
 export const GROUND_TRUTH_PATH = path.join(EVAL_DIR, "ground_truth.json");
 
-/** Per-document field evidence audit files */
 export const EVIDENCE_DIR = path.join(OUTPUT_DIR, "evidence");
 
 export const OLLAMA_API_URL: string =

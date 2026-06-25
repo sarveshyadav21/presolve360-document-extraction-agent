@@ -10,6 +10,7 @@ Deterministic pipeline: OCR receipts/invoices, extract structured fields via loc
 | OCR | Tesseract.js (images), pdf-parse (PDF text layer) |
 | LLM | Ollama (`llama3:latest` or `qwen3:4b`) |
 | Schema | Zod |
+| UI | Next.js 15, Tailwind, shadcn-style components, Framer Motion |
 | Output | CSV + per-document evidence JSON |
 
 ## Prerequisites
@@ -25,10 +26,24 @@ Place documents in `./input/` (`.png`, `.jpg`, `.jpeg`, `.pdf`).
 ## Run
 
 ```bash
-npm start          # full pipeline
-npm run build      # typecheck
+npm start          # CLI batch pipeline (input/ folder)
+npm run ui         # web UI at http://localhost:3000
+npm run build      # typecheck pipeline
+npm run ui:build   # production build for web UI
 npx tsx src/verify-fix-test.ts   # regression tests (requires output/ocr_logs)
 ```
+
+### Web UI
+
+Drag & drop or paste receipt images, watch live progress while Ollama runs, then download the sorted CSV.
+
+```bash
+ollama serve
+npm install
+npm run ui
+```
+
+Open **http://localhost:3000** — upload up to 50 files (PNG/JPG/PDF) per batch.
 
 ## Pipeline
 

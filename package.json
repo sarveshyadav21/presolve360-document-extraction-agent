@@ -3,11 +3,16 @@
   "version": "1.0.0",
   "description": "TypeScript document extraction and validation pipeline using Tesseract.js and Ollama",
   "main": "dist/pipeline.js",
+  "workspaces": [
+    "web"
+  ],
   "scripts": {
     "start": "tsx src/pipeline.ts",
     "build": "tsc",
     "build:run": "tsc && node dist/pipeline.js",
     "dev": "tsx watch src/pipeline.ts",
+    "ui": "npm run dev --workspace=web",
+    "ui:build": "npm run build --workspace=web",
     "evaluate": "tsx src/evaluate.ts",
     "benchmark": "tsx src/benchmark.ts"
   },

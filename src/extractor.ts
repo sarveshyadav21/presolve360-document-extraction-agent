@@ -104,12 +104,6 @@ Return this exact JSON structure (all fields required):
 }
 `;
 
-/**
- * Coerces a raw LLM value to number | null.
- * Handles: numeric strings, currency-prefixed strings ("$12.50"), null,
- * "null", "none", "n/a", "-", whitespace-only.
- *
- */
 function coerceNumeric(val: unknown): number | null {
   if (val === null || val === undefined) return null;
   if (typeof val === "number") return isNaN(val) ? null : val;

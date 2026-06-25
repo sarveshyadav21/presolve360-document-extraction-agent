@@ -1,6 +1,4 @@
-/**
- * Shared receipt date parsing — used by validator, verify, and regex extract.
- */
+
 
 const MONTHS: Record<string, number> = {
   jan: 0,
@@ -134,7 +132,6 @@ const DATE_PATTERNS: DatePattern[] = [
   },
 ];
 
-/** Strip labels and trailing clock / OCR-garbled time tokens. */
 export function normalizeDateInput(raw: string): string {
   return raw
     .replace(/^(?:date|tarikh|issued|vdate)\s*[:.]?\s*/i, "")
@@ -143,7 +140,6 @@ export function normalizeDateInput(raw: string): string {
     .trim();
 }
 
-/** Extract leading compact date token from strings like `11022017 93548 AM`. */
 function extractCompactDateToken(raw: string): string {
   const compact = raw.match(/\b(\d{2})(\d{2})(\d{4})\b/);
   return compact?.[0] ?? raw;

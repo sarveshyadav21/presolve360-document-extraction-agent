@@ -1,4 +1,3 @@
-/** Accuracy evaluation against ground-truth JSON. */
 
 import * as fs from "fs";
 import * as path from "path";

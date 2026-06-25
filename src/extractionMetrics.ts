@@ -1,7 +1,4 @@
-/**
- * src/extractionMetrics.ts
- * Post-run extraction diagnostics — aggregates failure counts across a batch.
- */
+
 
 import * as fs from "fs";
 import * as path from "path";

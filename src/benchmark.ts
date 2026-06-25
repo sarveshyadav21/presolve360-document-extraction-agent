@@ -1,10 +1,4 @@
-/**
- * src/benchmark.ts
- * Model benchmarking — compares llama3, qwen3, phi3 across labeled documents.
- *
- * Usage:
- *   BENCHMARK_MODELS=qwen3:4b,llama3:latest,phi3:mini npm run benchmark
- */
+
 
 import * as fs from "fs";
 import * as path from "path";
