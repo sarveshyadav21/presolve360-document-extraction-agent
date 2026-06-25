@@ -1,44 +1,11 @@
-/**
- * src/types.ts
- * ────────────
- * All TypeScript interfaces and enums for the document extraction pipeline.
- *
- * Schemas
- * ───────
- * - LineItem          : A single purchased item row from an invoice.
- * - InvoiceExtraction : Raw structured data returned by the LLM extractor.
- * - ValidationResult  : Output of the deterministic validator.
- * - PipelineRecord    : Final enriched record written to CSV.
- *
- * Design Principles
- * ─────────────────
- * - All optional fields are typed as `T | null` (explicit nullability).
- * - No runtime logic lives in this file — pure type declarations only.
- * - Monetary fields are `number | null` to handle absent values cleanly.
- * - ReviewStatus is a string enum so CSV serialisation is unambiguous.
- */
+/** Shared types and enums. */
 
-// ─────────────────────────────────────────────
-// Enums
-// ─────────────────────────────────────────────
-
-/** Review priority assigned by the calibrator module. */
 export enum ReviewStatus {
   PASS   = "PASS",
   REVIEW = "REVIEW",
   FAIL   = "FAIL",
 }
 
-// ─────────────────────────────────────────────
-// Schema: LineItem
-// ─────────────────────────────────────────────
-
-/**
- * Represents a single line item on an invoice or receipt.
- * All monetary values are number | null.
- * The LLM is instructed to emit null for any field it cannot read
- * confidently — never a fabricated number.
- */
 export interface LineItem {
   description : string | null;
   quantity    : number | null;
@@ -46,15 +13,6 @@ export interface LineItem {
   total_price : number | null;
 }
 
-// ─────────────────────────────────────────────
-// Schema: InvoiceExtraction
-// ─────────────────────────────────────────────
-
-/**
- * Structured output of the LLM extractor for a single document.
- * Populated entirely from the Ollama JSON response.
- * No validation logic lives here — all fields are nullable.
- */
 export interface InvoiceExtraction {
   vendor_name : string | null;
   date        : string | null;
@@ -65,28 +23,33 @@ export interface InvoiceExtraction {
   currency    : string | null;
 }
 
-// ─────────────────────────────────────────────
-// Schema: ValidationResult
-// ─────────────────────────────────────────────
-
 /**
- * Structured output of the full validation pass for a single document.
+ * Structured output of the validation pass.
  *
- * - passed   : True only when issues list is empty.
- * - issues   : Hard failures — data integrity problems that must be reviewed.
- * - warnings : Soft signals — missing optional fields or borderline values.
- * - details  : Arbitrary key-value metadata from individual checks.
+ * Severity tiers (business priority: vendor/total/date/currency before line items):
+ * - critical_issues → FAIL
+ * - soft_issues     → REVIEW
+ * - warnings        → do not block PASS
+ * - issues          → critical + soft (CSV backward compat)
  */
 export interface ValidationResult {
-  passed   : boolean;
-  issues   : string[];
-  warnings : string[];
-  details  : Record<string, unknown>;
+  passed          : boolean;
+  critical_issues : string[];
+  soft_issues     : string[];
+  warnings        : string[];
+  issues          : string[];
+  details         : Record<string, unknown>;
 }
 
-// ─────────────────────────────────────────────
-// Schema: OcrResult
-// ─────────────────────────────────────────────
+/** OCR quality tier for reviewer triage. */
+export type OcrQualityLabel = "GOOD" | "MEDIUM" | "POOR";
+
+/** Deterministic OCR text quality assessment. */
+export interface OcrQualityAssessment {
+  word_count : number;
+  score      : number;
+  label      : OcrQualityLabel;
+}
 
 /** Metadata returned alongside the extracted OCR text. */
 export interface OcrMeta {
@@ -106,19 +69,12 @@ export interface OcrResult {
   metadata : OcrMeta;
 }
 
-// ─────────────────────────────────────────────
-// Schema: ExtractionResult
-// ─────────────────────────────────────────────
-
 /** Return value of extractInvoice(). */
 export interface ExtractionResult {
   extraction : InvoiceExtraction | null;
   error      : string | null;
+  repairs    : string[];
 }
-
-// ─────────────────────────────────────────────
-// Schema: CalibrationResult
-// ─────────────────────────────────────────────
 
 /** Output of the calibrator module. */
 export interface CalibrationResult {
@@ -127,39 +83,131 @@ export interface CalibrationResult {
   status_reasons : string[];
 }
 
-// ─────────────────────────────────────────────
-// Schema: PipelineRecord
-// ─────────────────────────────────────────────
+// Schema: Evidence & Regex Candidates
 
-/**
- * The fully enriched record produced after all pipeline stages complete.
- *
- * Stages that populate this object:
- *   - ocr layer   → file_name, file_path, raw_text_preview, ocr_success
- *   - extractor   → extraction, extraction_success, extraction_error
- *   - validator   → validation_flags
- *   - calibrator  → confidence, status, status_reasons
- *
- * This is the schema that exporter.ts flattens and writes to CSV.
- */
+/** How a field value was chosen during multi-pass verification. */
+export type EvidenceSource = "regex" | "llm" | "verified";
+
+/** Audit trail for a single extracted field. */
+export interface FieldEvidence {
+  field           : string;
+  value           : string | number | null;
+  source          : EvidenceSource;
+  matched_text    : string | null;
+  confidence      : number;
+  override_reason : string | null;
+  verified_in_ocr : boolean;
+}
+
+/** Per-field evidence map attached to a verified extraction. */
+export type ExtractionEvidence = Partial<
+  Record<
+    "vendor_name" | "date" | "total" | "subtotal" | "tax" | "currency",
+    FieldEvidence
+  >
+>;
+
+/** A value found in OCR text by a regex pattern. */
+export interface RegexCandidate<T = string | number> {
+  value       : T;
+  matchedText : string;
+  lineIndex   : number;
+  confidence  : number;
+  pattern     : string;
+}
+
+/** Regex-first candidates for key invoice fields. */
+export interface RegexCandidates {
+  totals     : RegexCandidate<number>[];
+  dates      : RegexCandidate<string>[];
+  vendors    : RegexCandidate<string>[];
+  currencies : RegexCandidate<string>[];
+}
+
+/** Result of multi-pass verification (regex + LLM reconciliation). */
+export interface VerificationResult {
+  extraction : InvoiceExtraction;
+  evidence   : ExtractionEvidence;
+}
+
+/** Ground-truth label for one document (used by evaluate.ts). */
+export interface GroundTruthLabel {
+  file_name       : string;
+  vendor_name?    : string | null;
+  date?           : string | null;
+  total?          : number | null;
+  expected_status?: ReviewStatus | null;
+}
+
+/** Per-document evaluation outcome. */
+export interface EvalRecordResult {
+  file_name      : string;
+  vendor_match   : boolean | null;
+  date_match     : boolean | null;
+  total_match    : boolean | null;
+  status_match   : boolean | null;
+  predicted      : { vendor_name: string | null; date: string | null; total: number | null; status: ReviewStatus };
+  expected       : Partial<GroundTruthLabel>;
+}
+
+/** Aggregate accuracy metrics from an evaluation run. */
+export interface EvalMetrics {
+  documents          : number;
+  labeled_vendor     : number;
+  labeled_date       : number;
+  labeled_total      : number;
+  labeled_status     : number;
+  vendor_accuracy    : number;
+  date_accuracy      : number;
+  total_accuracy     : number;
+  status_accuracy    : number;
+  records            : EvalRecordResult[];
+}
+
+/** One model's scores from a benchmark run. */
+export interface BenchmarkModelResult {
+  model            : string;
+  vendor_accuracy  : number;
+  date_accuracy    : number;
+  total_accuracy   : number;
+  status_accuracy  : number;
+  overall_accuracy : number;
+  metrics          : EvalMetrics;
+  elapsed_sec      : number;
+}
+
+/** Post-run extraction quality diagnostics. */
+export interface ExtractionMetrics {
+  documents_processed      : number;
+  extraction_success_rate  : number;
+  missing_vendor_count     : number;
+  missing_total_count      : number;
+  invalid_date_count       : number;
+  currency_hallucination_count : number;
+  total_mismatch_count     : number;
+  pass_count               : number;
+  review_count             : number;
+  fail_count               : number;
+}
+
 export interface PipelineRecord {
-  // ── Identity ─────────────────────────────
   file_name  : string;
   file_path  : string;
 
-  // ── OCR ──────────────────────────────────
-  raw_text_preview : string | null;
-  ocr_success      : boolean;
+  raw_text_preview  : string | null;
+  ocr_success       : boolean;
+  ocr_quality_score : number;
+  ocr_quality_label : OcrQualityLabel;
 
-  // ── Extraction ───────────────────────────
   extraction         : InvoiceExtraction | null;
   extraction_success : boolean;
   extraction_error   : string | null;
+  evidence           : ExtractionEvidence | null;
 
-  // ── Validation ───────────────────────────
-  validation_flags : string[];
+  validation_issues   : string[];
+  validation_warnings : string[];
+  ocr_word_count      : number;
 
-  // ── Calibration ──────────────────────────
   confidence     : number;      // 0.0 – 1.0
   status         : ReviewStatus;
   status_reasons : string[];

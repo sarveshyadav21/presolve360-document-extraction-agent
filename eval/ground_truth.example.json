@@ -1,0 +1,16 @@
+[
+  {
+    "file_name": "X51005230605.jpg",
+    "vendor_name": "PETRON BKT LANJAN SB",
+    "date": "03/02/2018",
+    "total": 4.9,
+    "expected_status": "PASS"
+  },
+  {
+    "file_name": "X00016469671.jpg",
+    "vendor_name": "OIC MARKETING SDN BHD",
+    "date": "02/01/2019",
+    "total": 170.0,
+    "expected_status": "REVIEW"
+  }
+]

@@ -9,6 +9,11 @@ output/ocr_logs/
 
 # Debug files
 output/debug/
+output/ocr_logs
+output/evidence
+
+output/extraction_metrics.json
+output/pipeline.log
 
 # OS
 .DS_Store

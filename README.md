@@ -1,149 +1,135 @@
-# Document Extraction & Validation Agent — TypeScript
+# Document Extraction & Validation Agent
 
-A deterministic document extraction pipeline that OCRs invoices/receipts, extracts structured data via a local LLM, validates it with business rules, and outputs a reviewer-friendly CSV.
+Deterministic pipeline: OCR receipts/invoices, extract structured fields via local LLM, verify against OCR anchors, validate with tiered business rules, export CSV + evidence JSON.
 
 ## Tech Stack
 
 | Layer | Technology |
-|---|---|
+|-------|------------|
 | Runtime | Node.js ≥ 18 |
-| Language | TypeScript (strict) |
-| OCR | `tesseract.js` (WASM — no binary install needed) |
-| PDF parsing | `pdf-parse` (direct text) |
-| LLM extraction | Ollama `qwen3:4b` via HTTP |
-| Validation | Custom deterministic rules |
-| Schema validation | `zod` |
-| CSV output | `csv-stringify` |
-| Logging | `winston` |
+| OCR | Tesseract.js (images), pdf-parse (PDF text layer) |
+| LLM | Ollama (`llama3:latest` or `qwen3:4b`) |
+| Schema | Zod |
+| Output | CSV + per-document evidence JSON |
 
 ## Prerequisites
 
-1. **Node.js ≥ 18** installed
-2. **Ollama** running locally
-   ```bash
-   ollama serve
-   ollama pull qwen3:4b
-   ```
-
-## Setup
-
 ```bash
-# 1. Install dependencies
+ollama serve
+ollama pull llama3:latest   # or qwen3:4b — set OLLAMA_MODEL in .env
 npm install
-
-# 2. Copy env (already done — .env is pre-configured)
-# Edit .env if Ollama runs on a different port
-
-# 3. Drop your invoice images or PDFs into ./input/
-#    Supported: .png, .jpg, .jpeg, .pdf
 ```
 
-## Running
+Place documents in `./input/` (`.png`, `.jpg`, `.jpeg`, `.pdf`).
+
+## Run
 
 ```bash
-# Run the pipeline (tsx — no compile step needed)
-npm start
-
-# Or with hot-reload during development
-npm run dev
-
-# Or compile first, then run
-npm run build:run
+npm start          # full pipeline
+npm run build      # typecheck
+npx tsx src/verify-fix-test.ts   # regression tests (requires output/ocr_logs)
 ```
 
-## Output
+## Pipeline
 
-| File | Description |
-|---|---|
-| `output/results.csv` | Main reviewer CSV with one row per document |
-| `output/pipeline.log` | Full structured log of all pipeline events |
-| `output/ocr_logs/<filename>.txt` | Raw OCR text per document (audit trail) |
+```
+Image/PDF
+    │
+    ▼
+ OCR (ocr.ts) ──────────────────────────────┐
+    │                                        │
+    ▼                                        │
+ Regex candidates (regexExtract.ts)         │
+    │                                        │
+    ▼                                        │
+ LLM extraction + schema repair (extractor.ts)
+    │                                        │
+    ▼                                        │
+ Verify — reconcile LLM vs OCR (verify.ts)   │
+    │         evidence JSON                  │
+    ▼                                        │
+ Validate — tiered rules (validator.ts) ◄───┘
+    │
+    ▼
+ Calibrate — PASS / REVIEW / FAIL (calibrator.ts)
+    │
+    ▼
+ CSV + evidence export
+```
+
+## Status Definitions
+
+Business priority: **vendor → total → date → currency → tax → subtotal → line items**.
+
+| Status | Rule |
+|--------|------|
+| **PASS** | No critical or soft validation issues; confidence ≥ 0.80 |
+| **REVIEW** | No critical issues; soft issues present **or** confidence 0.60–0.79 |
+| **FAIL** | Any critical validation issue |
+
+Line-item math errors alone do **not** FAIL a receipt with correct header fields.
+
+### Validation tiers
+
+| Tier | Effect | Examples |
+|------|--------|----------|
+| Critical | FAIL | `missing_vendor_name`, `missing_total`, `currency_hallucination`, `total_not_found_in_ocr` (unverified) |
+| Soft | REVIEW | `invalid_date_format`, `subtotal_mismatch`, `total_mismatch` (OCR-verified total) |
+| Warning | Informational only | `line_item_math_mismatch`, `missing_tax`, `no_line_items` |
+
+## Output Files
+
+| Path | Description |
+|------|-------------|
+| `output/results.csv` | One row per document — reviewer summary |
+| `output/evidence/<stem>_evidence.json` | Field-level evidence, regex candidates, OCR quality |
+| `output/ocr_logs/<file>.txt` | Raw OCR transcript |
+| `output/pipeline.log` | Structured run log |
+| `output/extraction_metrics.json` | Batch aggregates |
 
 ## CSV Columns
 
 | Column | Description |
-|---|---|
+|--------|-------------|
 | `file_name` | Source filename |
-| `file_path` | Absolute path |
-| `ocr_success` | OCR completed without error |
-| `extraction_success` | LLM returned valid JSON |
-| `extraction_error` | Error message if extraction failed |
-| `vendor_name` | Extracted vendor name |
-| `date` | Invoice date (as found on document) |
-| `currency` | Currency code or symbol |
-| `subtotal` | Subtotal amount |
-| `tax` | Tax amount |
-| `total` | Grand total |
-| `line_items_count` | Number of line items |
-| `line_items_json` | Full line items as JSON |
-| `validation_issues` | Hard failures (pipe-delimited) |
-| `validation_warnings` | Soft warnings (pipe-delimited) |
-| `confidence` | Score in [0.0, 1.0] |
+| `vendor_name` | Verified vendor |
+| `date` | Verified date |
+| `subtotal` | Extracted subtotal |
+| `tax` | Extracted tax |
+| `total` | Verified total |
+| `currency` | Verified currency |
+| `confidence` | 0.0–1.0 deterministic score |
 | `status` | PASS / REVIEW / FAIL |
-| `status_reasons` | Human-readable explanation |
-| `raw_text_preview` | First 300 chars of OCR text |
+| `issues` | Critical + soft codes (pipe-delimited) |
+| `warnings` | Warning codes (pipe-delimited) |
+| `status_reasons` | Human-readable tier labels |
+| `ocr_word_count` | OCR word count |
+| `ocr_quality_score` | OCR quality 0.0–1.0 |
+| `ocr_quality_label` | GOOD / MEDIUM / POOR |
 
-## Status Thresholds
+## Evidence JSON
 
-| Status | Confidence |
-|---|---|
-| PASS | ≥ 0.80 |
-| REVIEW | ≥ 0.50 |
-| FAIL | < 0.50 |
+Each file under `output/evidence/` contains:
 
-## Confidence Formula
-
-```
-confidence = 1.0 - (issues × 0.20) - (warnings × 0.05)
-             clamped to [0.0, 1.0]
-```
-
-## Architecture
-
-```
-Documents (PNG/JPG/PDF)
-        │
-        ▼
-   ┌─────────────┐
-   │  ocr.ts     │  Tesseract.js + pdf-parse → raw text
-   └──────┬──────┘
-          ▼
-   ┌──────────────┐
-   │ extractor.ts │  Ollama qwen3:4b → InvoiceExtraction (Zod validated)
-   └──────┬───────┘
-          ▼
-   ┌──────────────┐
-   │ validator.ts │  7 deterministic checks → ValidationResult
-   └──────┬───────┘
-          ▼
-   ┌──────────────┐
-   │calibrator.ts │  confidence score + PASS/REVIEW/FAIL
-   └──────┬───────┘
-          ▼
-   ┌──────────────┐
-   │ exporter.ts  │  → output/results.csv
-   └──────────────┘
-```
+- `ocr_quality` — word count, score, label
+- `evidence` — per-field: value, source, confidence, `verified_in_ocr`, `override_reason`
+- `regex_candidates` — OCR anchors used by verify
+- `schema_repairs` — LLM schema normalizations
 
 ## Project Structure
 
 ```
-typescript_version/
-├── package.json
-├── tsconfig.json
-├── .env
-├── src/
-│   ├── types.ts       # All interfaces and enums
-│   ├── config.ts      # Env vars, paths, logger
-│   ├── ocr.ts         # Tesseract.js + PDF extraction
-│   ├── extractor.ts   # Ollama HTTP client
-│   ├── validator.ts   # Deterministic validation rules
-│   ├── calibrator.ts  # Confidence scoring
-│   ├── exporter.ts    # CSV output
-│   └── pipeline.ts    # Orchestrator (entry point)
-├── input/             # Drop documents here
-└── output/            # Generated at runtime
-    ├── results.csv
-    ├── pipeline.log
-    └── ocr_logs/
+src/
+  pipeline.ts       — orchestrator
+  ocr.ts            — OCR + quality scoring
+  regexExtract.ts   — regex-first candidates
+  extractor.ts      — Ollama LLM + Zod + repair
+  verify.ts         — LLM vs OCR reconciliation
+  validator.ts      — tiered validation rules
+  calibrator.ts     — confidence + status
+  ocrGrounding.ts   — shared OCR text matching
+  exporter.ts       — CSV export
+  repair.ts         — schema repair (used by extractor)
+input/              — source documents
+output/             — generated at runtime
 ```

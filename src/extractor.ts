@@ -1,109 +1,127 @@
-/**
- * src/extractor.ts
- * ────────────────
- * Ollama extraction client for the document extraction pipeline.
- *
- * Responsibilities
- * ────────────────
- * 1. Accept raw OCR text for a single document.
- * 2. Build a deterministic, zero-hallucination extraction prompt.
- * 3. POST to the local Ollama /api/chat endpoint using qwen3:4b.
- * 4. Force JSON-only output via Ollama's `format` parameter.
- * 5. Sanitize and parse the raw response string (strip markdown, trailing commas).
- * 6. Validate the parsed JSON against a Zod schema (replaces Pydantic).
- * 7. Return a fully validated InvoiceExtraction or a structured error.
- *
- * TypeScript ↔ Python mapping
- * ───────────────────────────
- * _build_payload()         → buildPayload()     [internal]
- * _sanitize_json_string()  → sanitizeJsonString() [internal]
- * _parse_and_validate()    → parseAndValidate()  [internal]
- * extract_invoice()        → extractInvoice()
- *
- * Ollama API Contract
- * ───────────────────
- *   POST http://localhost:11434/api/chat
- *   {
- *     "model":  "qwen3:4b",
- *     "format": "json",         ← forces JSON-only tokens in output
- *     "stream": false,
- *     "options": {
- *       "temperature": 0,       ← deterministic, no sampling
- *       "top_p":       1,
- *       "seed":        42,
- *       "think":       false,   ← disables qwen3 reasoning/thinking phase
- *       "num_predict": 512      ← caps output tokens to minimise latency
- *     },
- *     "messages": [
- *       { "role": "system", "content": <SYSTEM_PROMPT> },
- *       { "role": "user",   "content": <ocr_text> }
- *     ]
- *   }
- */
+/** Ollama LLM extraction with JSON schema validation. */
 
-import * as fs   from "fs";
+import * as fs from "fs";
 import * as path from "path";
 
 import axios, { AxiosError } from "axios";
 import { z } from "zod";
 
 import { logger, OLLAMA_API_URL, OLLAMA_MODEL, OUTPUT_DIR } from "./config.js";
+import { repairRawJson } from "./repair.js";
 import type { InvoiceExtraction, ExtractionResult } from "./types.js";
 
-// Directory for raw Ollama response dumps (created on first use)
 const DEBUG_DIR = path.join(OUTPUT_DIR, "debug");
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Prompt Template
-// ─────────────────────────────────────────────────────────────────────────────
+const SYSTEM_PROMPT = `
+You extract structured invoice/receipt data from OCR text.
 
-const SYSTEM_PROMPT = `You are a precise document data extraction engine.
-Your task is to extract structured invoice or receipt data from raw OCR text.
+STRICT SCHEMA RULES:
+- Return ONLY valid JSON. No markdown. No explanations. No reasoning.
+- Use EXACTLY these field names — never invent alternates.
+- Unknown values MUST be null. Never guess.
+- Monetary values MUST be numbers (not strings).
+- Preserve the date EXACTLY as written in the OCR text (including time if present).
 
-STRICT RULES — follow without exception:
-1. Return ONLY a valid JSON object. No explanation, no markdown, no extra text.
-2. If a field cannot be clearly read from the text, set it to null.
-   NEVER invent, guess, or fabricate values.
-3. Monetary values must be plain numbers (e.g. 12.50), never strings or currency symbols.
-4. The \`line_items\` field must be a JSON array (empty [] if no items are found).
-5. \`currency\` must be a single standardised string (e.g. "USD", "INR", "$") or null.
-6. \`date\` must be preserved exactly as it appears in the document.
+REQUIRED top-level fields:
+  vendor_name, date, line_items, subtotal, tax, total, currency
 
-Required JSON schema:
+REQUIRED line_items fields (every item):
+  description, quantity, unit_price, total_price
+
+FORBIDDEN line_item field names (never use these):
+  price, amount, qty, cost, line_total, name, item
+
+If only one price is visible for a line item, set BOTH unit_price AND total_price to that value.
+If quantity is not shown, set quantity to null (not 1).
+
+BAD output (wrong field names):
 {
-  "vendor_name":  string | null,
-  "date":         string | null,
-  "line_items": [
-    {
-      "description": string | null,
-      "quantity":    number | null,
-      "unit_price":  number | null,
-      "total_price": number | null
-    }
-  ],
-  "subtotal": number | null,
-  "tax":      number | null,
-  "total":    number | null,
-  "currency": string | null
-}`;
+  "vendor_name": "ACME SDN BHD",
+  "line_items": [{ "description": "Widget", "price": 170 }],
+  "total": 170
+}
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Zod Schema (replaces Pydantic in Python)
-// ─────────────────────────────────────────────────────────────────────────────
+GOOD output (correct schema):
+{
+  "vendor_name": "ACME SDN BHD",
+  "date": "02/01/2019 2:47:15 PM",
+  "line_items": [
+    { "description": "Widget", "quantity": null, "unit_price": 170, "total_price": 170 }
+  ],
+  "subtotal": 170,
+  "tax": null,
+  "total": 170,
+  "currency": "RM"
+}
+
+EXAMPLE 1 — OCR:
+PETRON BKT LANJAN SB
+03/02/2018
+V-POWER 4.900 L @ 0.571
+TOTAL RM 4.90
+
+GOOD output:
+{
+  "vendor_name": "PETRON BKT LANJAN SB",
+  "date": "03/02/2018",
+  "line_items": [
+    { "description": "V-POWER", "quantity": 4.9, "unit_price": 0.571, "total_price": 2.8 }
+  ],
+  "subtotal": null,
+  "tax": 0.28,
+  "total": 4.9,
+  "currency": "RM"
+}
+
+EXAMPLE 2 — OCR:
+OIC MARKETING SDN BHD
+02/01/2019 2:47:15 PM
+Item A  170.00
+TOTAL 170.00
+
+GOOD output:
+{
+  "vendor_name": "OIC MARKETING SDN BHD",
+  "date": "02/01/2019 2:47:15 PM",
+  "line_items": [
+    { "description": "Item A", "quantity": null, "unit_price": 170, "total_price": 170 }
+  ],
+  "subtotal": 170,
+  "tax": null,
+  "total": 170,
+  "currency": "RM"
+}
+
+Return this exact JSON structure (all fields required):
+{
+  "vendor_name": null,
+  "date": null,
+  "line_items": [],
+  "subtotal": null,
+  "tax": null,
+  "total": null,
+  "currency": null
+}
+`;
 
 /**
  * Coerces a raw LLM value to number | null.
  * Handles: numeric strings, currency-prefixed strings ("$12.50"), null,
  * "null", "none", "n/a", "-", whitespace-only.
  *
- * Mirrors Python's `coerce_numeric` field_validator.
  */
 function coerceNumeric(val: unknown): number | null {
   if (val === null || val === undefined) return null;
   if (typeof val === "number") return isNaN(val) ? null : val;
   if (typeof val === "string") {
-    const cleaned = val.trim().replace(/^[$€£¥₹]/, "").replace(/,/g, "");
-    if (cleaned === "" || ["null", "none", "n/a", "-"].includes(cleaned.toLowerCase())) {
+    const cleaned = val
+      .trim()
+      .replace(/^[$€£¥₹]/, "")
+      .replace(/,/g, "");
+    if (
+      cleaned === "" ||
+      ["null", "none", "n/a", "-"].includes(cleaned.toLowerCase())
+    ) {
       return null;
     }
     const n = parseFloat(cleaned);
@@ -112,17 +130,14 @@ function coerceNumeric(val: unknown): number | null {
   return null;
 }
 
-const numericField = z
-  .unknown()
-  .transform(coerceNumeric)
-  .nullable();
+const numericField = z.unknown().transform(coerceNumeric).nullable();
 
 const LineItemSchema = z.object({
   description: z.string().nullable().default(null),
   quantity: numericField.default(null),
   unit_price: numericField.default(null),
   total_price: numericField.default(null),
-});
+}).strict();
 
 const InvoiceExtractionSchema = z.object({
   vendor_name: z.string().nullable().default(null),
@@ -132,47 +147,45 @@ const InvoiceExtractionSchema = z.object({
   tax: numericField.default(null),
   total: numericField.default(null),
   currency: z.string().nullable().default(null),
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Internal Helpers
-// ─────────────────────────────────────────────────────────────────────────────
+}).strict();
 
 interface OllamaPayload {
   model: string;
   format: "json";
   stream: false;
   options: {
-    temperature : number;
-    top_p       : number;
-    seed        : number;
+    temperature: number;
+    top_p: number;
+    seed: number;
     /** Disable qwen3 chain-of-thought reasoning to eliminate the thinking phase. */
-    think       : boolean;
+    think: boolean;
     /** Hard cap on generated tokens — keeps responses short and fast. */
-    num_predict : number;
+    num_predict: number;
   };
   messages: Array<{ role: string; content: string }>;
 }
 
 /**
  * Constructs the JSON payload for the Ollama /api/chat endpoint.
- * Mirrors Python's `_build_payload()`.
  */
-function buildPayload(ocrText: string): OllamaPayload {
+function buildPayload(ocrText: string, model: string = OLLAMA_MODEL): OllamaPayload {
   return {
-    model: OLLAMA_MODEL,
+    model,
     format: "json",
     stream: false,
     options: {
-      temperature : 0,      // Deterministic — no creative sampling
-      top_p       : 1,
-      seed        : 42,
-      think       : false,  // Disable qwen3 reasoning phase — eliminates <think>…</think> latency
-      num_predict : 512,    // Cap output tokens; a valid InvoiceExtraction JSON is well under 512 tokens
+      temperature: 0, // Deterministic — no creative sampling
+      top_p: 1,
+      seed: 42,
+      think: false, // Disable qwen3 reasoning phase — eliminates <think>…</think> latency
+      num_predict: 512, // Cap output tokens; a valid InvoiceExtraction JSON is well under 512 tokens
     },
     messages: [
       { role: "system", content: SYSTEM_PROMPT },
-      { role: "user",   content: `Extract the invoice data from this OCR text:\n\n${ocrText}` },
+      {
+        role: "user",
+        content: `Extract the invoice data from this OCR text:\n\n${ocrText}`,
+      },
     ],
   };
 }
@@ -186,7 +199,6 @@ function buildPayload(ocrText: string): OllamaPayload {
  * - Trailing commas before } or ]
  * - BOM characters and stray whitespace
  *
- * Mirrors Python's `_sanitize_json_string()`.
  */
 function sanitizeJsonString(raw: string): string {
   let cleaned = raw.trim().replace(/^\uFEFF/, "");
@@ -196,7 +208,10 @@ function sanitizeJsonString(raw: string): string {
 
   // Remove markdown code fences
   if (cleaned.startsWith("```")) {
-    cleaned = cleaned.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+    cleaned = cleaned
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/, "")
+      .trim();
   }
 
   // Remove trailing commas before closing braces/brackets (invalid JSON)
@@ -213,12 +228,14 @@ function sanitizeJsonString(raw: string): string {
  * 2. Parse as JSON.
  * 3. Validate against the Zod schema (with numeric coercion).
  *
- * Mirrors Python's `_parse_and_validate()`.
  *
  * @throws Error  If string is not valid JSON after sanitization.
  * @throws Error  If parsed dict fails Zod schema validation.
  */
-function parseAndValidate(rawResponse: string): InvoiceExtraction {
+function parseAndValidate(
+  rawResponse: string,
+  fileName: string = "unknown",
+): { extraction: InvoiceExtraction; repairs: string[] } {
   const sanitized = sanitizeJsonString(rawResponse);
 
   let parsedDict: unknown;
@@ -227,67 +244,73 @@ function parseAndValidate(rawResponse: string): InvoiceExtraction {
   } catch (err) {
     throw new Error(
       `Ollama response is not valid JSON after sanitization. ` +
-      `Error: ${err}. Raw (first 500 chars): ${sanitized.slice(0, 500)}`
+        `Error: ${err}. Raw (first 500 chars): ${sanitized.slice(0, 500)}`,
     );
   }
 
-  if (typeof parsedDict !== "object" || parsedDict === null || Array.isArray(parsedDict)) {
+  if (
+    typeof parsedDict !== "object" ||
+    parsedDict === null ||
+    Array.isArray(parsedDict)
+  ) {
     throw new Error(
       `Expected a JSON object at top level, got ${Array.isArray(parsedDict) ? "array" : typeof parsedDict}. ` +
-      `Raw: ${sanitized.slice(0, 300)}`
+        `Raw: ${sanitized.slice(0, 300)}`,
     );
   }
 
-  const result = InvoiceExtractionSchema.safeParse(parsedDict);
+  const { extraction: repaired, repairs } = repairRawJson(
+    parsedDict as Record<string, unknown>,
+    fileName,
+  );
+
+  const result = InvoiceExtractionSchema.safeParse(repaired);
   if (!result.success) {
     const summary = result.error.errors
       .map((e) => `${e.path.join(".")}: ${e.message}`)
       .join("; ");
-    throw new Error(`Zod schema validation failed: ${summary}`);
+    const repairNote =
+      repairs.length > 0 ? ` Repairs attempted: ${repairs.join("; ")}.` : "";
+    throw new Error(`Zod schema validation failed: ${summary}.${repairNote}`);
   }
 
-  return result.data as InvoiceExtraction;
+  return { extraction: result.data as InvoiceExtraction, repairs };
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Public API
-// ─────────────────────────────────────────────────────────────────────────────
+export interface ExtractInvoiceOptions {
+  model?     : string;
+  timeoutMs? : number;
+}
 
 /**
- * Calls the local Ollama `qwen3:4b` model to extract structured invoice data
- * from raw OCR text.
- *
- * Mirrors Python's `extract_invoice()`.
- *
- * @param ocrText   Raw plain text produced by Tesseract for the document.
- * @param fileName  Source document filename — used only for log messages.
- * @param timeout   HTTP request timeout in milliseconds (default 120 000 ms).
- * @returns         ExtractionResult { extraction, error }.
+ * Calls the local Ollama model to extract structured invoice data from OCR text.
  */
 export async function extractInvoice(
   ocrText: string,
   fileName: string = "unknown",
-  timeoutMs: number = 300_000,
+  options: ExtractInvoiceOptions | number = 300_000,
 ): Promise<ExtractionResult> {
-
+  const opts: ExtractInvoiceOptions =
+    typeof options === "number" ? { timeoutMs: options } : options;
+  const model = opts.model ?? OLLAMA_MODEL;
+  const timeoutMs = opts.timeoutMs ?? 300_000;
   if (!ocrText || !ocrText.trim()) {
     const error = "OCR text is empty. Skipping extraction.";
     logger.warn(`[${fileName}] ${error}`);
-    return { extraction: null, error };
+    return { extraction: null, error, repairs: [] };
   }
 
-  const ollamaUrl  = `${OLLAMA_API_URL}/api/chat`;
-  const payload     = buildPayload(ocrText);
-  const promptSize  = Buffer.byteLength(JSON.stringify(payload), "utf8");
+  const ollamaUrl = `${OLLAMA_API_URL}/api/chat`;
+  const payload = buildPayload(ocrText, model);
+  const promptSize = Buffer.byteLength(JSON.stringify(payload), "utf8");
 
   logger.info(
-    `[${fileName}] Sending extraction request to Ollama (${OLLAMA_MODEL}) — ` +
-    `OCR text: ${ocrText.trim().length} chars | ` +
-    `Prompt payload: ${promptSize} bytes`
+    `[${fileName}] Sending extraction request to Ollama (${model}) — ` +
+      `OCR text: ${ocrText.trim().length} chars | ` +
+      `Prompt payload: ${promptSize} bytes`,
   );
   const start = Date.now();
 
-  // ── HTTP Call ──────────────────────────────────────────────────────────────
   let responseBody: Record<string, unknown>;
 
   try {
@@ -296,7 +319,6 @@ export async function extractInvoice(
       headers: { "Content-Type": "application/json" },
     });
     responseBody = response.data as Record<string, unknown>;
-
   } catch (err: unknown) {
     if (err instanceof AxiosError) {
       if (err.code === "ECONNREFUSED" || err.code === "ERR_NETWORK") {
@@ -304,76 +326,90 @@ export async function extractInvoice(
           `Cannot connect to Ollama at ${OLLAMA_API_URL}. ` +
           "Ensure Ollama is running: `ollama serve`";
         logger.error(`[${fileName}] ${error}`);
-        return { extraction: null, error };
+        return { extraction: null, error, repairs: [] };
       }
       if (err.code === "ECONNABORTED" || err.message.includes("timeout")) {
         const error = `Ollama request timed out after ${timeoutMs}ms for document '${fileName}'.`;
         logger.error(`[${fileName}] ${error}`);
-        return { extraction: null, error };
+        return { extraction: null, error, repairs: [] };
       }
       const statusCode = err.response?.status ?? "unknown";
       const body = JSON.stringify(err.response?.data ?? "").slice(0, 300);
       const error = `Ollama HTTP error ${statusCode}: ${body}`;
       logger.error(`[${fileName}] ${error}`);
-      return { extraction: null, error };
+      return { extraction: null, error, repairs: [] };
     }
     const error = `Unexpected network error during Ollama request: ${err}`;
     logger.error(`[${fileName}] ${error}`);
-    return { extraction: null, error };
+    return { extraction: null, error, repairs: [] };
   }
 
-  const elapsed      = ((Date.now() - start) / 1000).toFixed(2);
+  const elapsed = ((Date.now() - start) / 1000).toFixed(2);
   const responseSize = Buffer.byteLength(JSON.stringify(responseBody), "utf8");
   logger.info(
     `[${fileName}] Ollama responded in ${elapsed}s — ` +
-    `response body: ${responseSize} bytes`
+      `response body: ${responseSize} bytes`,
   );
 
-  // ── DEBUG: dump full raw response ─────────────────────────────────────────
   // Logs the complete Ollama response structure so we can identify the correct
   // content field path when the standard message.content path is empty.
   const rawResponseJson = JSON.stringify(responseBody, null, 2);
   logger.info(
     `[${fileName}] [DEBUG] Raw Ollama response (first 2000 chars):\n` +
-    rawResponseJson.slice(0, 2000)
+      rawResponseJson.slice(0, 2000),
   );
 
   // Persist the full response to disk for offline inspection
   try {
     fs.mkdirSync(DEBUG_DIR, { recursive: true });
-    const stem      = path.basename(fileName, path.extname(fileName));
+    const stem = path.basename(fileName, path.extname(fileName));
     const debugPath = path.join(DEBUG_DIR, `${stem}_ollama_response.json`);
     fs.writeFileSync(debugPath, rawResponseJson, "utf8");
     logger.info(`[${fileName}] [DEBUG] Full response saved to: ${debugPath}`);
   } catch (writeErr) {
-    logger.warn(`[${fileName}] [DEBUG] Could not save response dump: ${writeErr}`);
+    logger.warn(
+      `[${fileName}] [DEBUG] Could not save response dump: ${writeErr}`,
+    );
   }
 
-  // ── Extract content from response ─────────────────────────────────────────
-  const rawContent = (
-    (responseBody["message"] as Record<string, unknown> | undefined)?.["content"] ?? ""
-  ) as string;
+  const rawContent = ((
+    responseBody["message"] as Record<string, unknown> | undefined
+  )?.["content"] ?? "") as string;
+  const message = responseBody["message"];
+
+  logger.info(
+    `[${fileName}] content length: ${
+      typeof rawContent === "string" ? rawContent.length : 0
+    }`,
+  );
+
+  logger.info(
+    `[${fileName}] thinking length: ${
+      typeof (responseBody as any)?.message?.thinking === "string"
+        ? (responseBody as any).message.thinking.length
+        : 0
+    }`,
+  );
 
   if (!rawContent.trim()) {
     const error = "Ollama returned an empty message content.";
     logger.error(`[${fileName}] ${error}`);
-    return { extraction: null, error };
+    return { extraction: null, error, repairs: [] };
   }
 
-  // ── JSON Sanitize + Zod Validate ──────────────────────────────────────────
   try {
-    const extraction = parseAndValidate(rawContent);
+    const { extraction, repairs } = parseAndValidate(rawContent, fileName);
     logger.info(
       `[${fileName}] Extraction successful. ` +
-      `Vendor='${extraction.vendor_name}', ` +
-      `Total=${extraction.total}, ` +
-      `LineItems=${extraction.line_items.length}`
+        `Vendor='${extraction.vendor_name}', ` +
+        `Total=${extraction.total}, ` +
+        `LineItems=${extraction.line_items.length}` +
+        (repairs.length > 0 ? ` | Repairs=${repairs.length}` : ""),
     );
-    return { extraction, error: null };
-
+    return { extraction, error: null, repairs };
   } catch (err: unknown) {
     const error = err instanceof Error ? err.message : String(err);
     logger.error(`[${fileName}] ${error}`);
-    return { extraction: null, error };
+    return { extraction: null, error, repairs: [] };
   }
 }

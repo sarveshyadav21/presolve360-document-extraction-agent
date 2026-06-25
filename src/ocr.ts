@@ -1,30 +1,4 @@
-/**
- * src/ocr.ts
- * ──────────
- * OCR and text extraction layer for the document extraction pipeline.
- *
- * Responsibilities
- * ────────────────
- * 1. Preprocess images (grayscale + binary threshold) to improve OCR accuracy.
- * 2. Extract text from PNG/JPG/JPEG files using Tesseract.js (WASM — no binary required).
- * 3. Extract text from PDFs via pdf-parse (direct text layer only).
- *    If the PDF contains no extractable text (scanned/image-only PDF),
- *    extraction is skipped and a warning is recorded in metadata.
- * 4. Write per-file OCR text to output/ocr_logs/<filename>.txt for audit.
- * 5. Return a structured OcrResult with text + metadata.
- *
- * PDF Limitations
- * ───────────────
- * Only digitally-generated PDFs (with an embedded text layer) are supported.
- * Scanned/image-only PDFs will return an empty string with source = "pdf_no_text"
- * and a warning in metadata.error_message.
- *
- * TypeScript ↔ Python mapping
- * ───────────────────────────
- * preprocess_image()       → preprocessImage()
- * _extract_text_from_pdf() → extractTextFromPdf()  [internal]
- * process_document()       → processDocument()
- */
+/** OCR via Tesseract (images) and pdf-parse (text layer). */
 
 import * as fs   from "fs";
 import * as path from "path";
@@ -34,15 +8,10 @@ import Jimp      from "jimp";
 import pdfParse  from "pdf-parse";
 
 import { logger, OCR_LOGS_DIR } from "./config.js";
-import type { OcrResult, OcrMeta } from "./types.js";
-
-// ─────────────────────────────────────────────
-// Image Preprocessing
-// ─────────────────────────────────────────────
+import type { OcrResult, OcrMeta, OcrQualityAssessment, OcrQualityLabel } from "./types.js";
 
 /**
  * Applies grayscale conversion and binary thresholding to a raw image buffer.
- * Mirrors Python's `preprocess_image()` using Jimp instead of Pillow.
  *
  * Binary threshold: pixels with value > 127 → white (255), else → black (0).
  * This deterministic binarisation improves Tesseract accuracy on scanned docs.
@@ -71,10 +40,6 @@ async function preprocessImage(inputBuffer: Buffer): Promise<Buffer> {
   return await image.getBufferAsync(Jimp.MIME_PNG);
 }
 
-// ─────────────────────────────────────────────
-// PDF Text Extraction
-// ─────────────────────────────────────────────
-
 interface PdfExtractionResult {
   text      : string;
   pageCount : number;
@@ -89,7 +54,6 @@ interface PdfExtractionResult {
  * If the extracted text is too short (< 50 chars), the PDF is considered
  * scanned/image-only and a warning is recorded — no OCR rendering is attempted.
  *
- * Mirrors Python's `_extract_text_from_pdf()` (direct-text strategy only).
  *
  * @param pdfPath  Absolute path to the PDF file.
  * @returns        Extracted text, page count, source label, and optional warning.
@@ -129,15 +93,10 @@ async function extractTextFromPdf(pdfPath: string): Promise<PdfExtractionResult>
   return { text, pageCount, source: "direct_pdf_text", warning: null };
 }
 
-// ─────────────────────────────────────────────
-// Public API
-// ─────────────────────────────────────────────
-
 /**
  * Orchestrates plain text extraction from a target document file.
  * Supports PNG, JPG, JPEG (via Tesseract.js) and PDF (via pdf-parse).
  *
- * Mirrors Python's `process_document()`.
  *
  * Saves raw OCR output to output/ocr_logs/<filename>.txt for audit.
  *
@@ -204,7 +163,6 @@ export async function processDocument(filePath: string): Promise<OcrResult> {
 
     extractedText = extractedText.trim();
 
-    // ── Write OCR audit log ───────────────────────────────────────────────
     const logFilePath = path.join(OCR_LOGS_DIR, `${fileName}.txt`);
     fs.writeFileSync(logFilePath, extractedText, "utf8");
     logger.info(`Saved OCR log transcript to: ${logFilePath}`);
@@ -226,4 +184,66 @@ export async function processDocument(filePath: string): Promise<OcrResult> {
   );
 
   return { text: extractedText, metadata };
+}
+
+const GARBAGE_OCR_PATTERNS = [
+  /#{3,}/,
+  /\?{2,}/,
+  /_{3,}/,
+  /[^\x20-\x7E\u00A0]{4,}/,
+  /(.)\1{5,}/,
+];
+
+/**
+ * Scores OCR output quality for reviewer triage.
+ * Factors: word count, token length, symbol noise, numeric ratio, garbage patterns.
+ */
+export function assessOcrQuality(ocrText: string): OcrQualityAssessment {
+  const trimmed = ocrText?.trim() ?? "";
+  const words = trimmed ? trimmed.split(/\s+/).filter(Boolean) : [];
+  const wordCount = words.length;
+
+  if (wordCount === 0) {
+    return { word_count: 0, score: 0, label: "POOR" };
+  }
+
+  const avgTokenLen =
+    words.reduce((sum, w) => sum + w.replace(/[^a-zA-Z0-9]/g, "").length, 0) /
+    wordCount;
+
+  const nonAsciiRatio =
+    (trimmed.match(/[^\x20-\x7E]/g)?.length ?? 0) / trimmed.length;
+
+  const numericChars = trimmed.match(/\d/g)?.length ?? 0;
+  const numericRatio = numericChars / trimmed.length;
+
+  let garbageHits = 0;
+  for (const pat of GARBAGE_OCR_PATTERNS) {
+    if (pat.test(trimmed)) garbageHits++;
+  }
+
+  let score = 1.0;
+  if (wordCount < 10) score -= 0.35;
+  else if (wordCount < 30) score -= 0.15;
+  else if (wordCount < 60) score -= 0.05;
+
+  if (avgTokenLen < 2.5) score -= 0.2;
+  else if (avgTokenLen < 3.5) score -= 0.08;
+
+  if (nonAsciiRatio > 0.08) score -= 0.15;
+  if (numericRatio > 0.45) score -= 0.1;
+  score -= garbageHits * 0.08;
+
+  score = Math.max(0, Math.min(1, score));
+
+  let label: OcrQualityLabel;
+  if (score >= 0.7) label = "GOOD";
+  else if (score >= 0.45) label = "MEDIUM";
+  else label = "POOR";
+
+  return {
+    word_count: wordCount,
+    score: parseFloat(score.toFixed(4)),
+    label,
+  };
 }

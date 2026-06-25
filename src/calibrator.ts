@@ -1,125 +1,134 @@
 /**
  * src/calibrator.ts
- * ─────────────────
  * Deterministic confidence scoring and status assignment.
  *
- * Responsibilities
- * ────────────────
- * 1. Accept a ValidationResult from the validator.
- * 2. Compute a confidence score in [0.0, 1.0] using a deterministic formula.
- * 3. Assign a ReviewStatus (PASS / REVIEW / FAIL) based on the score.
- * 4. Generate human-readable status_reasons for the CSV reviewer.
+ * Status rules:
+ *   FAIL   — any critical issue
+ *   REVIEW — soft issues present or confidence < 0.80
+ *   PASS   — no critical or soft issues, confidence >= 0.80
  *
- * Confidence Formula
- * ──────────────────
- *   base       = 1.0
- *   per issue  = -0.20   (hard failures, e.g. math mismatch)
- *   per warning= -0.05   (soft signals, e.g. missing optional field)
- *   final      = clamp(base + penalties, 0.0, 1.0)
- *
- * Status Thresholds
- * ─────────────────
- *   confidence >= 0.80 → PASS
- *   confidence >= 0.50 → REVIEW
- *   confidence <  0.50 → FAIL
- *
- * No randomness. Same input always produces same output.
+ * Warnings (line items, missing tax, etc.) do not block PASS.
  */
 
 import { ReviewStatus } from "./types.js";
 import type { ValidationResult, CalibrationResult } from "./types.js";
 
-// ─────────────────────────────────────────────
-// Constants
-// ─────────────────────────────────────────────
+const CRITICAL_PENALTIES: Record<string, number> = {
+  missing_vendor_name: 0.5,
+  missing_total: 0.5,
+  currency_hallucination: 0.35,
+  extracted_total_not_supported_by_document: 0.35,
+  empty_ocr_output: 0.6,
+  total_not_found_in_ocr: 0.3,
+  total_mismatch: 0.35,
+};
 
-/** Confidence penalty for each hard failure (issue). */
-const PENALTY_PER_ISSUE: number = 0.20;
+const SOFT_PENALTIES: Record<string, number> = {
+  invalid_date_format: 0.1,
+  implausible_date: 0.1,
+  invalid_currency_format: 0.08,
+  vendor_not_found_in_ocr: 0.12,
+  vendor_likely_address: 0.18,
+  subtotal_mismatch: 0.15,
+  total_mismatch: 0.15,
+  total_equals_tax_field: 0.15,
+  low_ocr_word_count: 0.2,
+};
 
-/** Confidence penalty for each soft warning. */
-const PENALTY_PER_WARNING: number = 0.05;
+const WARNING_PENALTIES: Record<string, number> = {
+  missing_tax: 0.02,
+  missing_currency: 0.03,
+  missing_date: 0.03,
+  line_items_incomplete_fields: 0.03,
+  line_item_math_mismatch: 0.04,
+  cannot_verify_subtotal: 0.03,
+  missing_subtotal: 0.05,
+  no_line_items: 0.08,
+  date_not_found_in_ocr: 0.03,
+  currency_not_found_in_ocr: 0.03,
+};
 
-/** Minimum confidence to assign PASS status. */
-const PASS_THRESHOLD: number = 0.80;
+const PASS_CONFIDENCE_THRESHOLD = 0.8;
 
-/** Minimum confidence to assign REVIEW status. */
-const REVIEW_THRESHOLD: number = 0.50;
-
-// ─────────────────────────────────────────────
-// Internal Helpers
-// ─────────────────────────────────────────────
-
-/**
- * Clamps a number to the inclusive range [min, max].
- */
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
-/**
- * Maps an issue or warning code to a human-readable explanation.
- * Used to populate `status_reasons` in the CSV.
- */
 function describeCode(code: string): string {
   const descriptions: Record<string, string> = {
-    // Issues (hard failures)
-    missing_vendor_name       : "Vendor name is absent — document cannot be attributed.",
-    missing_total             : "Total amount is absent — document has no financial value.",
-    invalid_date_format       : "Date field could not be parsed by any known format.",
-    implausible_date          : "Date year is outside the plausible range (1990 – current year + 1).",
-    invalid_currency_format   : "Currency value does not match any known ISO code or symbol.",
-    line_item_math_mismatch   : "One or more line items: quantity × unit_price ≠ total_price.",
-    subtotal_mismatch         : "Sum of line item totals does not match declared subtotal.",
-    total_mismatch            : "Subtotal + tax does not match declared total.",
-    empty_ocr_output          : "OCR extracted no text — document may be blank or corrupted.",
-    low_ocr_word_count        : "OCR word count below minimum threshold — document may be illegible.",
-    // Warnings (soft signals)
-    missing_date              : "Date field is absent (optional but expected).",
-    missing_currency          : "Currency field is absent (optional but expected).",
-    no_line_items             : "No line items were extracted.",
-    line_items_incomplete_fields : "Some line items have missing quantity, unit_price, or total_price.",
-    missing_subtotal          : "Subtotal field is absent.",
-    cannot_verify_subtotal    : "Cannot verify subtotal — no line item total_prices available.",
-    missing_tax               : "Tax field is absent; treated as zero for total validation.",
+    missing_vendor_name: "Vendor name is absent — document cannot be attributed.",
+    missing_total: "Total amount is absent — document has no financial value.",
+    invalid_date_format: "Date field could not be parsed by any known format.",
+    implausible_date: "Date year is outside the plausible range (1990 – current year + 1).",
+    invalid_currency_format: "Currency value does not match any known ISO code or symbol.",
+    line_item_math_mismatch: "One or more line items: quantity × unit_price ≠ total_price.",
+    subtotal_mismatch: "Sum of line item totals does not match declared subtotal.",
+    total_mismatch: "Subtotal + tax does not match declared total.",
+    total_equals_tax_field:
+      "Extracted total equals the tax field — likely confused with a GST net/tax table amount.",
+    vendor_not_found_in_ocr: "Extracted vendor name was not found in the source document text.",
+    vendor_likely_address:
+      "Extracted vendor looks like a street address rather than a business name.",
+    total_not_found_in_ocr: "Extracted total amount was not found in the source document text.",
+    extracted_total_not_supported_by_document:
+      "Extracted total does not match any monetary amount visible in the source document.",
+    currency_hallucination: "Extracted currency was not found in the source document.",
+    empty_ocr_output: "OCR extracted no text — document may be blank or corrupted.",
+    low_ocr_word_count: "OCR word count below minimum threshold — document may be illegible.",
+    missing_date: "Date field is absent (optional but expected).",
+    missing_currency: "Currency field is absent (optional but expected).",
+    date_not_found_in_ocr: "Extracted date was not found verbatim in the source document text.",
+    currency_not_found_in_ocr: "Extracted currency was not found in the source document text.",
+    no_line_items: "No line items were extracted.",
+    line_items_incomplete_fields:
+      "Some line items have missing quantity, unit_price, or total_price.",
+    missing_subtotal: "Subtotal field is absent.",
+    cannot_verify_subtotal:
+      "Subtotal could not be independently verified because line item totals were incomplete.",
+    missing_tax: "Tax field is absent; treated as zero for total validation.",
   };
   return descriptions[code] ?? code;
 }
 
-// ─────────────────────────────────────────────
-// Public API
-// ─────────────────────────────────────────────
-
-/**
- * Computes a deterministic confidence score and assigns a review status.
- *
- * @param validationResult  Output of the validator.
- * @param fileName          Source filename for log context only.
- * @returns                 CalibrationResult { confidence, status, status_reasons }.
- */
 export function calibrate(
-  validationResult : ValidationResult,
-  fileName         : string = "unknown",
+  validationResult: ValidationResult,
+  _fileName: string = "unknown",
 ): CalibrationResult {
-  // ── Confidence computation ──────────────────────────────────────────────
-  const issuePenalty   = validationResult.issues.length   * PENALTY_PER_ISSUE;
-  const warningPenalty = validationResult.warnings.length * PENALTY_PER_WARNING;
-  const raw            = 1.0 - issuePenalty - warningPenalty;
-  const confidence     = parseFloat(clamp(raw, 0.0, 1.0).toFixed(4));
+  const { critical_issues, soft_issues, warnings } = validationResult;
 
-  // ── Status assignment ───────────────────────────────────────────────────
+  const criticalPenalty = critical_issues.reduce(
+    (sum, code) => sum + (CRITICAL_PENALTIES[code] ?? 0.25),
+    0,
+  );
+  const softPenalty = soft_issues.reduce(
+    (sum, code) => sum + (SOFT_PENALTIES[code] ?? 0.1),
+    0,
+  );
+  const warningPenalty = warnings.reduce(
+    (sum, code) => sum + (WARNING_PENALTIES[code] ?? 0.03),
+    0,
+  );
+
+  const confidence = parseFloat(
+    clamp(1.0 - criticalPenalty - softPenalty - warningPenalty, 0.0, 1.0).toFixed(4),
+  );
+
   let status: ReviewStatus;
-  if (confidence >= PASS_THRESHOLD) {
-    status = ReviewStatus.PASS;
-  } else if (confidence >= REVIEW_THRESHOLD) {
+  if (critical_issues.length > 0) {
+    status = ReviewStatus.FAIL;
+  } else if (
+    soft_issues.length > 0 ||
+    confidence < PASS_CONFIDENCE_THRESHOLD
+  ) {
     status = ReviewStatus.REVIEW;
   } else {
-    status = ReviewStatus.FAIL;
+    status = ReviewStatus.PASS;
   }
 
-  // ── Human-readable reasons ──────────────────────────────────────────────
   const status_reasons: string[] = [
-    ...validationResult.issues.map((code) => `[ISSUE] ${describeCode(code)}`),
-    ...validationResult.warnings.map((code) => `[WARN] ${describeCode(code)}`),
+    ...critical_issues.map((code) => `[CRITICAL] ${describeCode(code)}`),
+    ...soft_issues.map((code) => `[SOFT] ${describeCode(code)}`),
+    ...warnings.map((code) => `[WARN] ${describeCode(code)}`),
   ];
 
   if (status_reasons.length === 0) {
