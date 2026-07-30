@@ -6,7 +6,7 @@
     "dev": "next dev",
     "build": "next build",
     "ui:build": "next build",
-    "start": "next start"
+    "start": "next start -H 0.0.0.0"
   },
   "dependencies": {
     "@radix-ui/react-progress": "^1.1.1",
