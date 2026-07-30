@@ -294,6 +294,12 @@ export async function extractInvoice(
     return { extraction: null, error, repairs: [] };
   }
 
+  const normalizedUrl = OLLAMA_API_URL.toLowerCase().trim();
+  if (normalizedUrl === "disabled" || normalizedUrl === "none" || normalizedUrl === "false" || normalizedUrl === "off") {
+    logger.info(`[${fileName}] AI extraction disabled (OLLAMA_API_URL=${OLLAMA_API_URL}). Using OCR + Regex engine.`);
+    return { extraction: null, error: "AI extraction disabled", repairs: [] };
+  }
+
   const ollamaUrl = `${OLLAMA_API_URL}/api/chat`;
   const payload = buildPayload(ocrText, model);
   const promptSize = Buffer.byteLength(JSON.stringify(payload), "utf8");
