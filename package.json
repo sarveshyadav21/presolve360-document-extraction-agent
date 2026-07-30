@@ -13,6 +13,7 @@
     "dev": "tsx watch src/pipeline.ts",
     "ui": "npm run dev --workspace=web",
     "ui:build": "npm run build --workspace=web",
+    "ui:start": "npm run start --workspace=web",
     "evaluate": "tsx src/evaluate.ts",
     "benchmark": "tsx src/benchmark.ts"
   },
