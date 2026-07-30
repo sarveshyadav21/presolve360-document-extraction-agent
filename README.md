@@ -51,6 +51,22 @@ npm run ui
 
 Open **http://localhost:3000** — upload up to 50 files (PNG/JPG/PDF) per batch.
 
+## Deployment ($0 Free Tier)
+
+### Render.com (Recommended)
+1. Create a **Web Service** on Render connected to this repository.
+2. Configure settings:
+   - **Runtime**: `Node`
+   - **Build Command**: `npm install && npm run build`
+   - **Start Command**: `npm run ui:start`
+3. Environment Variables:
+   - `OLLAMA_API_URL=disabled` (bypasses LLM for $0 cost, running full OCR + Regex extraction).
+
+### Vercel
+1. Connect repository on Vercel.
+2. Build Command: `npm run build`
+3. Environment Variables: `OLLAMA_API_URL=disabled`
+
 ## Pipeline
 
 ```
