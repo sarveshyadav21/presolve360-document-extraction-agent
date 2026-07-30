@@ -1,5 +1,5 @@
 {
   "version": 2,
-  "buildCommand": "npm run ui:build",
+  "buildCommand": "npm run build",
   "framework": "nextjs"
 }
